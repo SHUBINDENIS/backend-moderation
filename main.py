@@ -1,5 +1,9 @@
 import logging
+import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
+import asyncpg
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
@@ -9,10 +13,23 @@ from repositories.predictions import InMemoryPredictionRepository
 from routers.predictions import router
 
 logger = logging.getLogger(__name__)
+DEFAULT_DATABASE_URL = "postgresql://postgres:postgres@127.0.0.1:5435/hw"
 
 
-def create_app() -> FastAPI:
-    application = FastAPI(title="Сервис модерации объявлений", version="1.0.0")
+def create_app(*, database_url: str | None = None) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        dsn = database_url or os.environ.get("DATABASE_URL", DEFAULT_DATABASE_URL)
+        # Первый запрос к БД открывает соединение; /predict работает и без PostgreSQL.
+        async with asyncpg.create_pool(
+            dsn, min_size=0, max_size=10, timeout=5, command_timeout=5
+        ) as pool:
+            application.state.db_pool = pool
+            yield
+
+    application = FastAPI(
+        title="Сервис модерации объявлений", version="1.0.0", lifespan=lifespan
+    )
     application.state.prediction_repository = InMemoryPredictionRepository()
 
     @application.get("/", include_in_schema=False)
@@ -46,6 +63,7 @@ def create_app() -> FastAPI:
             )
             # Документация отражает реальную замену 422 на 400.
             schema["paths"]["/predict"]["post"]["responses"].pop("422", None)
+            schema["paths"]["/simple_predict"]["get"]["responses"].pop("422", None)
             application.openapi_schema = schema
         return application.openapi_schema
 
