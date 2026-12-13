@@ -2,6 +2,9 @@
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-ra"
+markers = [
+    "integration: интеграционные тесты, требующие PostgreSQL и/или Redis",
+]
 
 [tool.ruff]
 target-version = "py311"

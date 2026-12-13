@@ -11,14 +11,16 @@ from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from aiokafka.errors import CommitFailedError
 from aiokafka.structs import ConsumerRecord
 from pydantic import AwareDatetime, BaseModel, ConfigDict, ValidationError
+from redis.asyncio import Redis
 
-from config import database_url
+from config import database_url, redis_url
 from jobs.runtime import kafka_bootstrap_servers, kafka_producer, shutdown_event
 from repositories.advertisements import AdvertisementRepository
 from repositories.moderation_tasks import DLQ_TOPIC, REQUESTS_TOPIC
 from repositories.predictions import InMemoryPredictionRepository
 from schemas import PositiveId
 from services.moderation import ModerationService
+from storages.prediction_cache import PredictionCache, RedisPredictionCache
 
 logger = logging.getLogger(__name__)
 GROUP_ID = "moderation-worker"
@@ -69,8 +71,12 @@ async def claim_event(connection: asyncpg.Connection, event_id: UUID) -> bool:
 
 
 async def process_event(
-    pool: asyncpg.Pool, service: ModerationService, event: ModerationEvent
+    pool: asyncpg.Pool,
+    service: ModerationService,
+    event: ModerationEvent,
+    cache: PredictionCache | None = None,
 ) -> None:
+    updated = False
     try:
         async with pool.acquire() as connection, connection.transaction():
             if not await claim_event(connection, event.event_id):
@@ -109,6 +115,7 @@ async def process_event(
                 event.task_id,
                 result,
             )
+            updated = True
     except (
         OSError,
         asyncpg.PostgresConnectionError,
@@ -119,6 +126,10 @@ async def process_event(
     ) as error:
         raise TemporaryModerationError(str(error) or type(error).__name__) from error
 
+    if updated and cache is not None:
+        await cache.delete_task_result(event.task_id)
+        await cache.delete_item_prediction(event.item_id)
+
 
 async def send_to_dlq(
     pool: asyncpg.Pool,
@@ -127,6 +138,7 @@ async def send_to_dlq(
     identity: TaskIdentity | None,
     error: Exception,
     attempts: int,
+    cache: PredictionCache | None = None,
 ) -> None:
     try:
         original = json.loads(message.value)
@@ -151,6 +163,7 @@ async def send_to_dlq(
         )
         return
 
+    updated = False
     async with pool.acquire() as connection, connection.transaction():
         if not await claim_event(connection, identity.event_id):
             logger.info("Skipping duplicate event %s", identity.event_id)
@@ -169,6 +182,9 @@ async def send_to_dlq(
         await asyncio.wait_for(
             producer.send_and_wait(DLQ_TOPIC, key=message.key, value=payload), timeout=5
         )
+        updated = True
+    if updated and cache is not None:
+        await cache.delete_task_result(identity.task_id)
     logger.warning("Sent task %s to DLQ after %s attempt(s)", identity.task_id, attempts)
 
 
@@ -177,6 +193,7 @@ async def handle_with_retry(
     service: ModerationService,
     producer: AIOKafkaProducer,
     message: ConsumerRecord,
+    cache: PredictionCache | None = None,
 ) -> None:
     try:
         event = ModerationEvent.model_validate_json(message.value)
@@ -186,19 +203,23 @@ async def handle_with_retry(
             identity = TaskIdentity.model_validate_json(message.value)
         except ValidationError:
             identity = None
-        await send_to_dlq(pool, producer, message, identity, error, attempts=1)
+        await send_to_dlq(pool, producer, message, identity, error, attempts=1, cache=cache)
         return
 
     for attempt in range(MAX_ATTEMPTS):
         try:
-            await process_event(pool, service, event)
+            await process_event(pool, service, event, cache=cache)
             return
         except PermanentModerationError as error:
-            await send_to_dlq(pool, producer, message, event, error, attempts=attempt + 1)
+            await send_to_dlq(
+                pool, producer, message, event, error, attempts=attempt + 1, cache=cache
+            )
             return
         except TemporaryModerationError as error:
             if attempt == MAX_ATTEMPTS - 1:
-                await send_to_dlq(pool, producer, message, event, error, attempts=attempt + 1)
+                await send_to_dlq(
+                    pool, producer, message, event, error, attempts=attempt + 1, cache=cache
+                )
                 return
             logger.warning("Temporary error on task %s: %s", event.task_id, error)
             await asyncio.sleep(backoff_delay(attempt))
@@ -210,6 +231,7 @@ async def consume(
     consumer: AIOKafkaConsumer,
     producer: AIOKafkaProducer,
     stop: asyncio.Event,
+    cache: PredictionCache | None = None,
 ) -> None:
     while not stop.is_set():
         records = await consumer.getmany(timeout_ms=500, max_records=1)
@@ -217,7 +239,7 @@ async def consume(
             for message in messages:
                 if stop.is_set():
                     return
-                await handle_with_retry(pool, service, producer, message)
+                await handle_with_retry(pool, service, producer, message, cache=cache)
                 try:
                     await consumer.commit({partition: message.offset + 1})
                 except CommitFailedError:
@@ -239,6 +261,13 @@ async def main() -> None:
         auto_offset_reset="earliest",
     )
     service = ModerationService(InMemoryPredictionRepository())
+    redis_client = Redis.from_url(
+        redis_url(),
+        decode_responses=True,
+        socket_connect_timeout=5,
+        socket_timeout=5,
+    )
+    cache = RedisPredictionCache(redis_client)
     try:
         await producer.start()
         await consumer.start()
@@ -246,12 +275,15 @@ async def main() -> None:
             database_url(), min_size=0, max_size=2, timeout=5, command_timeout=5
         ) as pool:
             logger.info("Moderation worker is ready")
-            await consume(pool, service, consumer, producer, stop)
+            await consume(pool, service, consumer, producer, stop, cache=cache)
     finally:
         try:
             await consumer.stop()
         finally:
-            await producer.stop()
+            try:
+                await producer.stop()
+            finally:
+                await redis_client.aclose()
 
 
 if __name__ == "__main__":

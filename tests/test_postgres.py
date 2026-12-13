@@ -5,7 +5,7 @@ from httpx import AsyncClient
 from repositories.advertisements import AdvertisementRepository
 from repositories.users import UserRepository
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.integration]
 
 
 @pytest.mark.parametrize(
@@ -41,6 +41,11 @@ async def test_repositories_create_users_and_advertisements(pool: Pool) -> None:
 
     repository = AdvertisementRepository(pool)
     item_id = await repository.create(seller_id, "Лампа", "Настольная", 23, 3)
+    is_closed = await pool.fetchval(
+        "SELECT is_closed FROM advertisements WHERE id = $1",
+        item_id,
+    )
+    assert is_closed is False
     advertisement = await repository.get_prediction_data(item_id)
     assert advertisement is not None
     assert advertisement.model_dump() == {

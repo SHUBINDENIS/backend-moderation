@@ -13,10 +13,13 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 from psycopg2 import sql
+from redis.asyncio import Redis
 
 from main import create_app
 from repositories.advertisements import AdvertisementRepository
 from repositories.users import UserRepository
+from services import moderation as moderation_service
+from storages.prediction_cache import RedisPredictionCache
 
 
 @pytest.fixture(scope="session")
@@ -24,9 +27,18 @@ def anyio_backend() -> str:
     return "asyncio"
 
 
+@pytest.fixture(autouse=True)
+def disable_model_delay(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Отключает искусственную задержку модели в тестах (сама задержка тестируется отдельно)."""
+    monkeypatch.setattr(moderation_service.time, "sleep", lambda _seconds: None)
+
+
 @pytest.fixture
 def app(tmp_path: Path) -> FastAPI:
-    return create_app(audit_log_path=tmp_path / "predictions.jsonl")
+    return create_app(
+        audit_log_path=tmp_path / "predictions.jsonl",
+        enable_redis=False,
+    )
 
 
 @pytest.fixture
@@ -79,8 +91,47 @@ def test_database_url() -> Iterator[str]:
 
 
 @pytest.fixture
+def test_redis_url() -> str:
+    url = os.environ.get("TEST_REDIS_URL")
+    if not url:
+        pytest.skip("Set TEST_REDIS_URL to run the Redis integration tests")
+    return url
+
+
+@pytest.fixture
+async def redis_client(test_redis_url: str) -> AsyncIterator[Redis]:
+    client = Redis.from_url(
+        test_redis_url,
+        decode_responses=True,
+        socket_connect_timeout=5,
+        socket_timeout=5,
+    )
+    try:
+        await client.ping()
+        yield client
+    finally:
+        await client.aclose()
+
+
+@pytest.fixture
+async def redis_cache(redis_client: Redis) -> AsyncIterator[RedisPredictionCache]:
+    prefix = f"test_moderation_{uuid4().hex}"
+    cache = RedisPredictionCache(redis_client, key_prefix=prefix)
+    try:
+        yield cache
+    finally:
+        keys = [key async for key in redis_client.scan_iter(match=f"{prefix}:*")]
+        if keys:
+            await redis_client.delete(*keys)
+
+
+@pytest.fixture
 async def postgres_app(test_database_url: str, tmp_path: Path) -> AsyncIterator[FastAPI]:
-    app = create_app(database_url=test_database_url, audit_log_path=tmp_path / "predictions.jsonl")
+    app = create_app(
+        database_url=test_database_url,
+        audit_log_path=tmp_path / "predictions.jsonl",
+        enable_redis=False,
+    )
     async with app.router.lifespan_context(app):
         yield app
 
@@ -93,6 +144,28 @@ def pool(postgres_app: FastAPI) -> Pool:
 @pytest.fixture
 async def postgres_client(postgres_app: FastAPI) -> AsyncIterator[AsyncClient]:
     transport = ASGITransport(app=postgres_app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        yield client
+
+
+@pytest.fixture
+async def full_app(
+    test_database_url: str,
+    redis_cache: RedisPredictionCache,
+    tmp_path: Path,
+) -> AsyncIterator[FastAPI]:
+    app = create_app(
+        database_url=test_database_url,
+        prediction_cache=redis_cache,
+        audit_log_path=tmp_path / "predictions.jsonl",
+    )
+    async with app.router.lifespan_context(app):
+        yield app
+
+
+@pytest.fixture
+async def full_client(full_app: FastAPI) -> AsyncIterator[AsyncClient]:
+    transport = ASGITransport(app=full_app, raise_app_exceptions=False)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         yield client
 

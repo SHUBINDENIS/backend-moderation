@@ -49,6 +49,7 @@ async def queued_task(pool: asyncpg.Pool, advertisement_id: int) -> tuple[int, C
     return task_id, message
 
 
+@pytest.mark.integration
 @pytest.mark.anyio
 async def test_create_and_read_pending(
     postgres_client: AsyncClient, pool: asyncpg.Pool, advertisement_id: int
@@ -71,12 +72,14 @@ async def test_create_and_read_pending(
     assert response.json() == {**result, "is_violation": None, "error_message": None}
 
 
+@pytest.mark.integration
 @pytest.mark.anyio
 async def test_unknown_item_and_task(postgres_client: AsyncClient) -> None:
     assert (await postgres_client.post("/async_predict", json={"item_id": 1})).status_code == 404
     assert (await postgres_client.get("/moderation_result/1")).status_code == 404
 
 
+@pytest.mark.integration
 @pytest.mark.anyio
 async def test_outbox_insert_failure_rolls_back_task(
     postgres_client: AsyncClient, pool: asyncpg.Pool, advertisement_id: int
@@ -88,6 +91,7 @@ async def test_outbox_insert_failure_rolls_back_task(
     assert await pool.fetchval("SELECT count(*) FROM outbox") == 0
 
 
+@pytest.mark.integration
 @pytest.mark.anyio
 async def test_relay_marks_only_acknowledged_outbox_rows(
     pool: asyncpg.Pool, queued_task: tuple[int, ConsumerRecord]
@@ -111,6 +115,7 @@ async def test_relay_marks_only_acknowledged_outbox_rows(
     assert not await publish_next(pool, producer)
 
 
+@pytest.mark.integration
 @pytest.mark.anyio
 async def test_relay_does_not_skip_locked_head_for_same_key(
     pool: asyncpg.Pool, advertisement_id: int, queued_task: tuple[int, ConsumerRecord]
@@ -125,6 +130,7 @@ async def test_relay_does_not_skip_locked_head_for_same_key(
     producer.send_and_wait.assert_not_awaited()
 
 
+@pytest.mark.integration
 @pytest.mark.anyio
 @pytest.mark.parametrize("temporary_failures", [0, 2])
 async def test_worker_recovers_and_deduplicates(
@@ -158,6 +164,7 @@ async def test_worker_recovers_and_deduplicates(
     }
 
 
+@pytest.mark.integration
 @pytest.mark.anyio
 @pytest.mark.parametrize("permanent", [True, False])
 async def test_worker_sends_failures_to_dlq(
@@ -227,7 +234,7 @@ async def test_worker_finishes_and_commits_current_message_on_shutdown(
     message = Mock(offset=5)
     consumer.getmany.return_value = {partition: [message]}
 
-    async def finish_processing(*args: object) -> None:
+    async def finish_processing(*args: object, **kwargs: object) -> None:
         stop.set()
         consumer.commit.assert_not_awaited()
 
@@ -238,6 +245,7 @@ async def test_worker_finishes_and_commits_current_message_on_shutdown(
     consumer.commit.assert_awaited_once_with({partition: 6})
 
 
+@pytest.mark.integration
 @pytest.mark.anyio
 async def test_worker_does_not_commit_when_dlq_is_unavailable(
     pool: asyncpg.Pool, queued_task: tuple[int, ConsumerRecord], advertisement_id: int
@@ -268,6 +276,7 @@ def test_backoff_growth_cap_and_jitter(
     uniform.assert_called_once_with(0, worker.JITTER)
 
 
+@pytest.mark.integration
 @pytest.mark.anyio
 async def test_simple_predict_writes_audit_log(
     postgres_client: AsyncClient, postgres_app: FastAPI, advertisement_id: int

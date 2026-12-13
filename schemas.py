@@ -38,3 +38,15 @@ class ModerationResult(BaseModel):
     status: Literal["pending", "completed", "failed"]
     is_violation: bool | None
     error_message: str | None
+
+
+class CloseAdvertisementRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    item_id: PositiveId
+
+
+class CloseAdvertisementResponse(BaseModel):
+    item_id: int
+    is_closed: Literal[True] = True
+    deleted_tasks: int

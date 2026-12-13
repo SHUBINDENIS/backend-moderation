@@ -2,8 +2,10 @@ from unittest.mock import Mock
 
 import pytest
 
+from config import DEFAULT_MODEL_DELAY_MAX_SECONDS, DEFAULT_MODEL_DELAY_MIN_SECONDS
 from repositories.predictions import PredictionRepository
 from schemas import PredictionRequest
+from services import moderation as moderation_module
 from services.moderation import ModerationService
 
 
@@ -27,3 +29,23 @@ def test_service_propagates_storage_failure(payload: dict) -> None:
     repository.save.side_effect = RuntimeError("Storage unavailable")
     with pytest.raises(RuntimeError, match="Storage unavailable"):
         ModerationService(repository).predict(PredictionRequest(**payload))
+
+
+def test_service_simulates_random_model_delay(
+    payload: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uniform = Mock(return_value=1.25)
+    sleep = Mock()
+    monkeypatch.setattr(moderation_module.random, "uniform", uniform)
+    monkeypatch.setattr(moderation_module.time, "sleep", sleep)
+
+    repository = Mock(spec=PredictionRepository)
+    service = ModerationService(repository)
+    assert service.predict(PredictionRequest(**payload)) is True
+
+    uniform.assert_called_once_with(
+        DEFAULT_MODEL_DELAY_MIN_SECONDS,
+        DEFAULT_MODEL_DELAY_MAX_SECONDS,
+    )
+    sleep.assert_called_once_with(1.25)
+    assert 0.1 <= sleep.call_args.args[0] <= 6.0

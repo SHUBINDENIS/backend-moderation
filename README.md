@@ -37,10 +37,14 @@ docker compose up -d --wait
 | Воркер | `python -m jobs.moderation_worker` |
 
 Сервис: http://127.0.0.1:8000. Документация API: http://127.0.0.1:8000/docs.
-Redpanda Console: http://127.0.0.1:8080. Docker Compose поднимает PostgreSQL 16 на порту 5435
-и Kafka-совместимый брокер Redpanda на порту 9092, оба на локальном интерфейсе.
+Redpanda Console: http://127.0.0.1:8080. Docker Compose поднимает PostgreSQL 16 на порту 5435,
+Kafka-совместимый брокер Redpanda на порту 9092 и Redis на порту 6379, все на локальном интерфейсе.
 Топик `moderation.requests` содержит три партиции, `moderation.requests.dlq` – одну.
 Остановить контейнеры с сохранением данных можно командой `docker compose stop`.
+
+Адрес Redis задаётся через `REDIS_URL` (по умолчанию `redis://127.0.0.1:6379/0`).
+Границы случайной задержки модели задаются через `MODEL_DELAY_MIN_SECONDS` и `MODEL_DELAY_MAX_SECONDS`
+(по умолчанию от `0.1` до `6.0` с).
 
 Если порт `5435` занят или зарезервирован, до запуска Compose задайте другой, например:
 
@@ -186,12 +190,39 @@ python -m jobs.outbox_cleanup
 По `SIGINT` или `SIGTERM` воркер прекращает брать новые сообщения, завершает текущее,
 коммитит его offset и закрывает consumer и producer. При штатном завершении код выхода – 0.
 
+### Закрытие объявления и кэширование в Redis
+
+`POST /close` принимает JSON `{"item_id": 1}`: отмечает объявление закрытым (`advertisements.is_closed = TRUE`),
+удаляет связанные строки в `moderation_results` и немедленно сбрасывает кэш в Redis по объявлению и всем его задачам.
+Для закрытого объявления `/simple_predict`, `/async_predict` и `/moderation_result/{task_id}` возвращают `404`.
+
+Кэш (`storages/prediction_cache.py`) проверяется до похода в PostgreSQL в `/simple_predict` и `/moderation_result/{task_id}`:
+- При промахе результат читается из БД / вычисляется моделью (со случайной задержкой `0.1–6.0` с) и записывается в Redis.
+- TTL: `3600` с для финальных результатов (`completed`/`failed`) и предсказаний по `item_id`; `15` с для `pending`.
+- При завершении/ошибке задачи в воркере, повторной отправке `/async_predict` или закрытии через `/close` кэш инвалидируется сразу, не дожидаясь истечения TTL.
+
+## Тесты
+
+Юнит-тесты не требуют запущенных контейнеров:
+
+```bash
+pytest -m "not integration"
+```
+
+Интеграционные тесты требуют PostgreSQL и Redis из `docker compose up -d --wait`:
+
+```powershell
+$env:TEST_DATABASE_URL = 'postgresql://postgres:postgres@127.0.0.1:5435/hw'
+$env:TEST_REDIS_URL = 'redis://127.0.0.1:6379/0'
+pytest -m integration
+```
+
 ## Структура
 
-- `routers/` – HTTP-обработчики.
-- `services/` – правило модерации.
-- `repositories/` – создание пользователей и объявлений, чтение через один `JOIN`,
-  хранение последнего результата по `item_id` в памяти процесса.
+- `routers/` – HTTP-обработчики (`/predict`, `/simple_predict`, `/close`, `/async_predict`, `/moderation_result/{task_id}`).
+- `services/` – правило модерации с имитацией задержки модели (`0.1–6.0` с) и аудит.
+- `storages/` – Redis-кэш результатов предсказаний (`RedisPredictionCache`).
+- `repositories/` – работа с пользователями, объявлениями, задачами модерации и кэшем.
 - `db/` – настройки и миграции. Внешний ключ `advertisements.seller_id` связывает
   объявление с продавцом и гарантирует, что запись продавца существует.
 - `schemas.py` – валидация входных данных.

@@ -8,33 +8,61 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
+from redis.asyncio import Redis
 
 from config import PROJECT_ROOT
 from config import database_url as configured_database_url
+from config import redis_url as configured_redis_url
 from repositories.predictions import InMemoryPredictionRepository
 from routers import moderation_tasks
 from routers.predictions import router
+from storages.prediction_cache import PredictionCache, RedisPredictionCache
 
 logger = logging.getLogger(__name__)
 
 
 def create_app(
-    *, database_url: str | None = None, audit_log_path: Path | None = None
+    *,
+    database_url: str | None = None,
+    redis_url: str | None = None,
+    prediction_cache: PredictionCache | None = None,
+    enable_redis: bool = True,
+    audit_log_path: Path | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         dsn = database_url or configured_database_url()
-        # Первый запрос к БД открывает соединение; /predict работает и без PostgreSQL.
-        async with asyncpg.create_pool(
-            dsn, min_size=0, max_size=10, timeout=5, command_timeout=5
-        ) as pool:
-            application.state.db_pool = pool
-            yield
+        redis_client: Redis | None = None
+        if prediction_cache is not None:
+            application.state.prediction_cache = prediction_cache
+        elif enable_redis:
+            redis_client = Redis.from_url(
+                redis_url or configured_redis_url(),
+                decode_responses=True,
+                socket_connect_timeout=5,
+                socket_timeout=5,
+            )
+            application.state.redis_client = redis_client
+            application.state.prediction_cache = RedisPredictionCache(redis_client)
+        else:
+            application.state.prediction_cache = None
+
+        try:
+            # Первый запрос к БД открывает соединение; /predict работает и без PostgreSQL.
+            async with asyncpg.create_pool(
+                dsn, min_size=0, max_size=10, timeout=5, command_timeout=5
+            ) as pool:
+                application.state.db_pool = pool
+                yield
+        finally:
+            if redis_client is not None:
+                await redis_client.aclose()
 
     application = FastAPI(
         title="Сервис модерации объявлений", version="1.0.0", lifespan=lifespan
     )
     application.state.prediction_repository = InMemoryPredictionRepository()
+    application.state.prediction_cache = prediction_cache
     application.state.audit_log_path = audit_log_path or PROJECT_ROOT / "logs/predictions.jsonl"
 
     @application.get("/", include_in_schema=False)
@@ -71,6 +99,7 @@ def create_app(
             for path, method in (
                 ("/predict", "post"),
                 ("/simple_predict", "get"),
+                ("/close", "post"),
                 ("/async_predict", "post"),
                 ("/moderation_result/{task_id}", "get"),
             ):

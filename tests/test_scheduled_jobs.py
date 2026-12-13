@@ -9,6 +9,7 @@ from repositories.moderation_tasks import ModerationTaskRepository
 pytestmark = pytest.mark.anyio
 
 
+@pytest.mark.integration
 async def test_monitor_reports_age_backlog_and_recent_failures(
     pool: asyncpg.Pool,
     advertisement_id: int,
@@ -54,6 +55,7 @@ async def test_monitor_reports_connection_failure(monkeypatch: pytest.MonkeyPatc
     }
 
 
+@pytest.mark.integration
 async def test_cleanup_respects_lock_and_retention(
     pool: asyncpg.Pool,
     advertisement_id: int,

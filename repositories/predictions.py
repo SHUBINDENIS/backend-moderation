@@ -22,3 +22,7 @@ class InMemoryPredictionRepository:
     def get(self, item_id: int) -> bool | None:
         with self._lock:
             return self._predictions.get(item_id)
+
+    def delete(self, item_id: int) -> None:
+        with self._lock:
+            self._predictions.pop(item_id, None)
