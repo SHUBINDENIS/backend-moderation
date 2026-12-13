@@ -1,0 +1,4 @@
+# Linux/WSL. Before installing, replace /srv/backend-moderation with the actual absolute
+# project directory and create its logs directory. Export DATABASE_URL here if it is non-default.
+*/5 * * * * cd /srv/backend-moderation && /srv/backend-moderation/.venv/bin/python -m jobs.moderation_monitor >> /srv/backend-moderation/logs/cron.log 2>&1
+0 3 * * * cd /srv/backend-moderation && /srv/backend-moderation/.venv/bin/python -m jobs.outbox_cleanup >> /srv/backend-moderation/logs/cron.log 2>&1

@@ -1,6 +1,11 @@
 """Контракт входных данных HTTP API."""
 
+from typing import Annotated, Literal
+
 from pydantic import BaseModel, ConfigDict, Field
+
+MAX_ID = 2**63 - 1
+PositiveId = Annotated[int, Field(ge=1, le=MAX_ID)]
 
 
 class PredictionRequest(BaseModel):
@@ -15,3 +20,21 @@ class PredictionRequest(BaseModel):
     description: str
     category: int
     images_qty: int = Field(ge=0)
+
+
+class AsyncPredictionRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    item_id: PositiveId
+
+
+class AsyncPredictionResponse(BaseModel):
+    task_id: int
+    status: Literal["pending"] = "pending"
+
+
+class ModerationResult(BaseModel):
+    task_id: int
+    status: Literal["pending", "completed", "failed"]
+    is_violation: bool | None
+    error_message: str | None
